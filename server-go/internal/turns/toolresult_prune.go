@@ -1,6 +1,7 @@
 package turns
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"github.com/yetone/alma/server-go/ai"
@@ -99,6 +100,72 @@ func pruneStaleToolResults(messages []ai.ModelMessage) []ai.ModelMessage {
 		replacement.Type = "text"
 		replacement.Value = toolPruneNote(part.ToolName, len(text))
 		out[l.msg].Parts[l.part].Output = &replacement
+		changed = true
+	}
+	if !changed {
+		return messages
+	}
+	return out
+}
+
+// toolInputNote is the placeholder input that replaces a pruned tool call
+// (Anthropic's context editing calls the same idea clear_tool_inputs). Tool
+// call arguments are re-sent on every step too, and a large run_script/Bash
+// argument is just as expensive as the result it produced; the recent ones
+// stay intact because the model may still be reasoning about them.
+func toolInputNote(chars int) map[string]any {
+	return map[string]any{
+		"_elided": fmt.Sprintf("older tool input elided to save context: %d chars", chars),
+	}
+}
+
+func toolInputSize(input any) int {
+	b, err := json.Marshal(input)
+	if err != nil {
+		return 0
+	}
+	return len(b)
+}
+
+// pruneStaleToolInputs keeps the most recent toolPruneKeepRecent tool-call
+// inputs verbatim and replaces older, large ones with a short map. It is the
+// input-side counterpart of pruneStaleToolResults: same keep window, same
+// minChars threshold, same pure-function / idempotent guarantee.
+func pruneStaleToolInputs(messages []ai.ModelMessage) []ai.ModelMessage {
+	type loc struct{ msg, part int }
+	var locs []loc
+	for i := range messages {
+		for j := range messages[i].Parts {
+			if messages[i].Parts[j].Type == "tool-call" {
+				locs = append(locs, loc{msg: i, part: j})
+			}
+		}
+	}
+	if len(locs) <= toolPruneKeepRecent {
+		return messages
+	}
+	cutoff := len(locs) - toolPruneKeepRecent
+
+	var out []ai.ModelMessage
+	copiedParts := map[int]bool{}
+	changed := false
+	for _, l := range locs[:cutoff] {
+		part := &messages[l.msg].Parts[l.part]
+		if part.Input == nil {
+			continue
+		}
+		n := toolInputSize(part.Input)
+		if n < toolPruneMinChars {
+			continue
+		}
+		if out == nil {
+			out = append([]ai.ModelMessage(nil), messages...)
+		}
+		if !copiedParts[l.msg] {
+			out[l.msg].Parts = append([]ai.ModelPart(nil), messages[l.msg].Parts...)
+			copiedParts[l.msg] = true
+		}
+		out[l.msg].Parts[l.part].Input = toolInputNote(n)
 		changed = true
 	}
 	if !changed {

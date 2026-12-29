@@ -1837,10 +1837,13 @@ func (t *turn) stream() (*nodebridge.TurnOutcome, *nodebridge.TurnError) {
 				if safe := stripImagesForNonVisionModel(stepMessages, p.TurnVisionInput); len(safe) > 0 && &safe[0] != &stepMessages[0] {
 					setMessages(safe)
 				}
-				// Keep only the most recent tool results verbatim; older,
-				// large ones become a short placeholder so they are not
-				// re-sent on every step between two compactions.
+				// Keep only the most recent tool results and tool-call inputs
+				// verbatim; older, large ones become a short placeholder so
+				// they are not re-sent on every step between two compactions.
 				if pruned := pruneStaleToolResults(stepMessages); len(pruned) > 0 && &pruned[0] != &stepMessages[0] {
+					setMessages(pruned)
+				}
+				if pruned := pruneStaleToolInputs(stepMessages); len(pruned) > 0 && &pruned[0] != &stepMessages[0] {
 					setMessages(pruned)
 				}
 				t.mu.Lock()

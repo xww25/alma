@@ -197,3 +197,120 @@ func TestPruneStaleToolResultsNonTextOutputUntouched(t *testing.T) {
 		t.Fatalf("structured tool output was rewritten to %T", out[2].Parts[0].Output.Value)
 	}
 }
+
+func assistantCallMsgWithInput(id string, size int) ai.ModelMessage {
+	return ai.ModelMessage{
+		Role: "assistant",
+		Parts: []ai.ModelPart{{
+			Type:       "tool-call",
+			ToolCallID: id,
+			ToolName:   "Bash",
+			Input:      map[string]any{"command": strings.Repeat("z", size)},
+		}},
+	}
+}
+
+func historyWithLargeInputs(n, size int) []ai.ModelMessage {
+	msgs := []ai.ModelMessage{{Role: "user", Content: "go"}}
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("call_%d", i)
+		msgs = append(msgs, assistantCallMsgWithInput(id, size), toolResultMsg(id, "Bash", 10))
+	}
+	return msgs
+}
+
+func TestPruneStaleToolInputsKeepsRecentVerbatim(t *testing.T) {
+	const n = 10
+	msgs := historyWithLargeInputs(n, 1000)
+	out := pruneStaleToolInputs(msgs)
+
+	var idx []int
+	for i := range out {
+		for j := range out[i].Parts {
+			if out[i].Parts[j].Type == "tool-call" {
+				idx = append(idx, i)
+			}
+		}
+	}
+	if len(idx) != n {
+		t.Fatalf("tool calls lost: %d -> %d", n, len(idx))
+	}
+	pruned, kept := 0, 0
+	for k, mi := range idx {
+		in := out[mi].Parts[0].Input
+		if k < n-toolPruneKeepRecent {
+			m, ok := in.(map[string]any)
+			if !ok {
+				t.Errorf("input %d not pruned to a map: %T", k, in)
+				continue
+			}
+			if _, ok := m["_elided"]; !ok {
+				t.Errorf("input %d has no _elided note: %v", k, m)
+			}
+			pruned++
+		} else {
+			if m, ok := in.(map[string]any); ok {
+				if _, bad := m["_elided"]; bad {
+					t.Errorf("recent input %d was pruned", k)
+				}
+			}
+			if sz := toolInputSize(in); sz < 1000 {
+				t.Errorf("recent input %d shrank to %d bytes", k, sz)
+			}
+			kept++
+		}
+	}
+	if pruned != n-toolPruneKeepRecent || kept != toolPruneKeepRecent {
+		t.Errorf("pruned=%d kept=%d, want %d/%d", pruned, kept, n-toolPruneKeepRecent, toolPruneKeepRecent)
+	}
+}
+
+func TestPruneStaleToolInputsSmallUntouched(t *testing.T) {
+	msgs := historyWithLargeInputs(9, 100) // JSON size ~116 < toolPruneMinChars
+	out := pruneStaleToolInputs(msgs)
+	for i := range out {
+		for _, p := range out[i].Parts {
+			if p.Type != "tool-call" {
+				continue
+			}
+			if m, ok := p.Input.(map[string]any); ok {
+				if _, bad := m["_elided"]; bad {
+					t.Fatalf("small input at msg %d was rewritten", i)
+				}
+			}
+		}
+	}
+}
+
+func TestPruneStaleToolInputsDoesNotMutateInput(t *testing.T) {
+	msgs := historyWithLargeInputs(9, 1000)
+	before := toolInputSize(msgs[1].Parts[0].Input)
+	_ = pruneStaleToolInputs(msgs)
+	if after := toolInputSize(msgs[1].Parts[0].Input); after != before {
+		t.Fatalf("input message was mutated: %d -> %d", before, after)
+	}
+}
+
+func TestPruneStaleToolInputsNoChangeReturnsSameSlice(t *testing.T) {
+	msgs := historyWithLargeInputs(toolPruneKeepRecent, 5000)
+	out := pruneStaleToolInputs(msgs)
+	if len(out) == 0 || &out[0] != &msgs[0] {
+		t.Fatal("expected the input slice back when nothing is old enough to prune")
+	}
+}
+
+func TestPruneStaleToolInputsIdempotent(t *testing.T) {
+	msgs := historyWithLargeInputs(12, 800)
+	once := pruneStaleToolInputs(msgs)
+	twice := pruneStaleToolInputs(once)
+	for i := range once {
+		for j := range once[i].Parts {
+			if once[i].Parts[j].Type != "tool-call" {
+				continue
+			}
+			if toolInputSize(once[i].Parts[j].Input) != toolInputSize(twice[i].Parts[j].Input) {
+				t.Fatalf("input prune is not idempotent at message %d part %d", i, j)
+			}
+		}
+	}
+}
