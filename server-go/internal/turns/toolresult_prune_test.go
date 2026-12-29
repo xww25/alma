@@ -410,17 +410,30 @@ func TestPruneStaleToolContextClearAtLeast(t *testing.T) {
 func TestToolPruneTrigger(t *testing.T) {
 	msgs := historyWithResults(10, 2000)
 	pol := defaultToolPrunePolicy()
-	if pol.triggered(msgs, 1e9) {
+	if pol.triggered(msgs, 1e9, 0) {
 		t.Fatal("a huge window should not trigger pruning")
 	}
-	if !pol.triggered(msgs, 100) {
+	if !pol.triggered(msgs, 100, 0) {
 		t.Fatal("a tiny window should trigger pruning")
 	}
-	if !defaultToolPrunePolicy().triggered(msgs, 0) {
+	if !defaultToolPrunePolicy().triggered(msgs, 0, 0) {
 		t.Fatal("an unknown window should mean always on")
 	}
 	pol.TriggerRatio = 0
-	if !pol.triggered(msgs, 1e9) {
+	if !pol.triggered(msgs, 1e9, 0) {
 		t.Fatal("ratio 0 should mean always on")
+	}
+	// The fixed part (system prompt + active tool definitions) counts toward
+	// the prompt: set the threshold just above the messages alone, then the
+	// same window triggers once the fixed overhead is added.
+	tiny := historyWithResults(toolPruneKeepRecent, 10)
+	est := estimateMessagesTokens(tiny)
+	window := float64(est+100) * 2 // threshold = est + 100 tokens
+	pol.TriggerRatio = 0.5
+	if pol.triggered(tiny, window, 0) {
+		t.Fatal("messages alone are below the threshold, should not trigger")
+	}
+	if !pol.triggered(tiny, window, 200) {
+		t.Fatal("fixed overhead should count toward the trigger")
 	}
 }

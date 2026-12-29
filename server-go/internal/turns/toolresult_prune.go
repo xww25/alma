@@ -138,12 +138,15 @@ func estimateMessagesTokens(messages []ai.ModelMessage) int {
 }
 
 // triggered reports whether the prompt is big enough for pruning to be worth
-// it. A ratio <= 0, or an unknown window, means always on.
-func (pol toolPrunePolicy) triggered(messages []ai.ModelMessage, contextWindow float64) bool {
+// it. fixedTokens is the part of the prompt that is not in messages (system
+// prompt + active tool definitions) — the same quantity the thread metadata
+// reports as fixedOverheadTokens. A ratio <= 0, or an unknown window, means
+// always on.
+func (pol toolPrunePolicy) triggered(messages []ai.ModelMessage, contextWindow float64, fixedTokens int) bool {
 	if pol.TriggerRatio <= 0 || contextWindow <= 0 {
 		return true
 	}
-	return float64(estimateMessagesTokens(messages)) >= pol.TriggerRatio*contextWindow
+	return float64(estimateMessagesTokens(messages)+fixedTokens) >= pol.TriggerRatio*contextWindow
 }
 
 // toolPruneNote is the placeholder that replaces a pruned tool result. It only

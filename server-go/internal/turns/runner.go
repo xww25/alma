@@ -1847,7 +1847,11 @@ func (t *turn) stream() (*nodebridge.TurnOutcome, *nodebridge.TurnError) {
 				if p.ContextWindow != nil {
 					pruneWindow = *p.ContextWindow
 				}
-				if prunePolicy.triggered(stepMessages, pruneWindow) {
+				pruneFixed := acpsession.EstimateTokens(p.SystemPrompt)
+				if defTokens, _ := turnprep.ToolDefinitionTokens(p.Tools, p.InitialActiveTools); defTokens > 0 {
+					pruneFixed += int(defTokens)
+				}
+				if prunePolicy.triggered(stepMessages, pruneWindow, pruneFixed) {
 					if pruned := pruneStaleToolContext(stepMessages, prunePolicy); len(pruned) > 0 && &pruned[0] != &stepMessages[0] {
 						setMessages(pruned)
 					}
