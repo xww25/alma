@@ -3,9 +3,13 @@ package turns
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 
 	"github.com/yetone/alma/server-go/ai"
 	"github.com/yetone/alma/server-go/ai/provider"
+	"github.com/yetone/alma/server-go/internal/acpsession"
 )
 
 // Per-request pruning of stale tool results and tool-call inputs.
@@ -24,7 +28,17 @@ import (
 // results / tool-call inputs intact and replace older, large ones with a short
 // fixed placeholder, mirroring Anthropic's context editing
 // (context_management.clear_tool_uses_20250919 and clear_tool_inputs) and
-// Claude Code's clearing of old tool results.
+// Claude Code's clearing of old tool results. The other three knobs of that
+// API are here too:
+//
+//   - trigger: only start pruning once the prompt reaches a share of the
+//     model's context window (ALMA_TOOL_PRUNE_TRIGGER_RATIO, default 0.5;
+//     0 = always). Measured on the un-pruned list, which only grows within a
+//     turn, so once on it stays on and the cached prefix does not flip-flop.
+//   - clear_at_least: skip the edit when it would free fewer than N tokens
+//     (ALMA_TOOL_PRUNE_CLEAR_AT_LEAST_TOKENS, default 0).
+//   - exclude_tools: comma-separated tool names that are never pruned
+//     (ALMA_TOOL_PRUNE_EXCLUDE_TOOLS, default none).
 //
 // Both rewrites are pure functions of the message list — no hidden state — so
 // they are idempotent: running them twice yields the same messages. When the
@@ -39,7 +53,77 @@ const (
 	// worth replacing. Smaller ones are left alone: the placeholder has a
 	// fixed cost and covering a tiny part saves nothing.
 	toolPruneMinChars = 400
+	// toolPruneTriggerRatio is the share of the context window at which
+	// pruning starts (Anthropic's trigger.input_tokens, as a ratio because
+	// Alma knows the window).
+	toolPruneTriggerRatio = 0.5
+	// toolPruneCharsPerToken turns the char counts here into the token unit
+	// clear_at_least and the trigger use.
+	toolPruneCharsPerToken = 4
 )
+
+// toolPrunePolicy is the tunable half of the pruning (Anthropic's trigger,
+// keep, clear_at_least, exclude_tools). The zero value is not valid: build it
+// with defaultToolPrunePolicy.
+type toolPrunePolicy struct {
+	KeepRecent         int
+	MinChars           int
+	ClearAtLeastTokens int
+	TriggerRatio       float64
+	ExcludeTools       map[string]bool
+}
+
+func defaultToolPrunePolicy() toolPrunePolicy {
+	return toolPrunePolicy{
+		KeepRecent:   toolPruneKeepRecent,
+		MinChars:     toolPruneMinChars,
+		TriggerRatio: toolPruneTriggerRatio,
+	}
+}
+
+// toolPrunePolicyFromEnv reads the optional knobs from the environment.
+// Unset or malformed values keep the default.
+func toolPrunePolicyFromEnv() toolPrunePolicy {
+	pol := defaultToolPrunePolicy()
+	if v := strings.TrimSpace(os.Getenv("ALMA_TOOL_PRUNE_TRIGGER_RATIO")); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
+			pol.TriggerRatio = f
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ALMA_TOOL_PRUNE_CLEAR_AT_LEAST_TOKENS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			pol.ClearAtLeastTokens = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ALMA_TOOL_PRUNE_EXCLUDE_TOOLS")); v != "" {
+		pol.ExcludeTools = map[string]bool{}
+		for _, name := range strings.Split(v, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				pol.ExcludeTools[name] = true
+			}
+		}
+	}
+	return pol
+}
+
+// estimateMessagesTokens is the token estimate of a message list, the same
+// char-based estimate compaction uses.
+func estimateMessagesTokens(messages []ai.ModelMessage) int {
+	b, err := json.Marshal(messages)
+	if err != nil {
+		return 0
+	}
+	return acpsession.EstimateTokens(string(b))
+}
+
+// triggered reports whether the prompt is big enough for pruning to be worth
+// it. A ratio <= 0, or an unknown window, means always on.
+func (pol toolPrunePolicy) triggered(messages []ai.ModelMessage, contextWindow float64) bool {
+	if pol.TriggerRatio <= 0 || contextWindow <= 0 {
+		return true
+	}
+	return float64(estimateMessagesTokens(messages)) >= pol.TriggerRatio*contextWindow
+}
 
 // toolPruneNote is the placeholder that replaces a pruned tool result. It only
 // depends on the tool name and the original size, so it is reproducible from
@@ -86,11 +170,12 @@ func toolInputSize(input any) int {
 type toolPartLoc struct{ msg, part int }
 
 // pruneStaleToolParts is the shared rewrite: collect every part matched by
-// match, keep the last toolPruneKeepRecent, and replace older ones whose
-// size(part) >= toolPruneMinChars via replace. It returns a new slice; the
-// input is not modified. When nothing is eligible it returns the input slice
-// unchanged so callers can detect "no change".
-func pruneStaleToolParts(messages []ai.ModelMessage, match func(*ai.ModelPart) bool, size func(*ai.ModelPart) int, replace func(*ai.ModelPart, int)) []ai.ModelMessage {
+// match, keep the last pol.KeepRecent, and replace older ones whose
+// size(part) >= pol.MinChars via replace. Parts of an excluded tool are left
+// alone. It returns a new slice and the chars saved; the input is not
+// modified. When nothing is eligible it returns the input slice unchanged so
+// callers can detect "no change".
+func pruneStaleToolParts(messages []ai.ModelMessage, pol toolPrunePolicy, match func(*ai.ModelPart) bool, size func(*ai.ModelPart) int, replace func(*ai.ModelPart, int)) ([]ai.ModelMessage, int) {
 	var locs []toolPartLoc
 	for i := range messages {
 		for j := range messages[i].Parts {
@@ -99,18 +184,21 @@ func pruneStaleToolParts(messages []ai.ModelMessage, match func(*ai.ModelPart) b
 			}
 		}
 	}
-	if len(locs) <= toolPruneKeepRecent {
-		return messages
+	if len(locs) <= pol.KeepRecent {
+		return messages, 0
 	}
-	cutoff := len(locs) - toolPruneKeepRecent
+	cutoff := len(locs) - pol.KeepRecent
 
 	var out []ai.ModelMessage
 	copiedParts := map[int]bool{}
-	changed := false
+	saved := 0
 	for _, l := range locs[:cutoff] {
 		part := &messages[l.msg].Parts[l.part]
+		if pol.ExcludeTools[part.ToolName] {
+			continue
+		}
 		n := size(part)
-		if n < toolPruneMinChars {
+		if n < pol.MinChars {
 			continue
 		}
 		if out == nil {
@@ -121,18 +209,23 @@ func pruneStaleToolParts(messages []ai.ModelMessage, match func(*ai.ModelPart) b
 			copiedParts[l.msg] = true
 		}
 		replace(&out[l.msg].Parts[l.part], n)
-		changed = true
+		saved += n - size(&out[l.msg].Parts[l.part])
 	}
-	if !changed {
-		return messages
+	if out == nil {
+		return messages, 0
 	}
-	return out
+	return out, saved
 }
 
 // pruneStaleToolResults rewrites the messages so that all but the most recent
-// toolPruneKeepRecent tool-result parts are replaced by a short placeholder.
+// tool-result parts are replaced by a short placeholder.
 func pruneStaleToolResults(messages []ai.ModelMessage) []ai.ModelMessage {
-	return pruneStaleToolParts(messages,
+	out, _ := pruneStaleToolResultsWith(messages, defaultToolPrunePolicy())
+	return out
+}
+
+func pruneStaleToolResultsWith(messages []ai.ModelMessage, pol toolPrunePolicy) ([]ai.ModelMessage, int) {
+	return pruneStaleToolParts(messages, pol,
 		func(p *ai.ModelPart) bool { return p.Type == "tool-result" && p.Output != nil },
 		func(p *ai.ModelPart) int {
 			text, ok := toolResultText(p.Output)
@@ -149,13 +242,32 @@ func pruneStaleToolResults(messages []ai.ModelMessage) []ai.ModelMessage {
 		})
 }
 
-// pruneStaleToolInputs keeps the most recent toolPruneKeepRecent tool-call
-// inputs verbatim and replaces older, large ones with a short map. It is the
-// input-side counterpart of pruneStaleToolResults: same keep window, same
-// minChars threshold, same pure-function / idempotent guarantee.
+// pruneStaleToolInputs keeps the most recent tool-call inputs verbatim and
+// replaces older, large ones with a short map. It is the input-side
+// counterpart of pruneStaleToolResults: same policy, same pure-function /
+// idempotent guarantee.
 func pruneStaleToolInputs(messages []ai.ModelMessage) []ai.ModelMessage {
-	return pruneStaleToolParts(messages,
+	out, _ := pruneStaleToolInputsWith(messages, defaultToolPrunePolicy())
+	return out
+}
+
+func pruneStaleToolInputsWith(messages []ai.ModelMessage, pol toolPrunePolicy) ([]ai.ModelMessage, int) {
+	return pruneStaleToolParts(messages, pol,
 		func(p *ai.ModelPart) bool { return p.Type == "tool-call" && p.Input != nil },
 		func(p *ai.ModelPart) int { return toolInputSize(p.Input) },
 		func(p *ai.ModelPart, n int) { p.Input = toolInputNote(n) })
+}
+
+// pruneStaleToolContext is the single entry the turn runner calls: it applies
+// both prunes under the policy and enforces clear_at_least over the combined
+// saving (Anthropic's clear_at_least counts the whole edit). When the saving
+// is below the floor, the messages are returned unchanged.
+func pruneStaleToolContext(messages []ai.ModelMessage, pol toolPrunePolicy) []ai.ModelMessage {
+	out, saved := pruneStaleToolResultsWith(messages, pol)
+	next, savedInputs := pruneStaleToolInputsWith(out, pol)
+	saved += savedInputs
+	if pol.ClearAtLeastTokens > 0 && saved/toolPruneCharsPerToken < pol.ClearAtLeastTokens {
+		return messages
+	}
+	return next
 }

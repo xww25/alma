@@ -1840,11 +1840,17 @@ func (t *turn) stream() (*nodebridge.TurnOutcome, *nodebridge.TurnError) {
 				// Keep only the most recent tool results and tool-call inputs
 				// verbatim; older, large ones become a short placeholder so
 				// they are not re-sent on every step between two compactions.
-				if pruned := pruneStaleToolResults(stepMessages); len(pruned) > 0 && &pruned[0] != &stepMessages[0] {
-					setMessages(pruned)
+				// Starts once the prompt reaches toolPruneTriggerRatio of the
+				// window (trigger), honours exclude_tools and clear_at_least.
+				prunePolicy := toolPrunePolicyFromEnv()
+				pruneWindow := 0.0
+				if p.ContextWindow != nil {
+					pruneWindow = *p.ContextWindow
 				}
-				if pruned := pruneStaleToolInputs(stepMessages); len(pruned) > 0 && &pruned[0] != &stepMessages[0] {
-					setMessages(pruned)
+				if prunePolicy.triggered(stepMessages, pruneWindow) {
+					if pruned := pruneStaleToolContext(stepMessages, prunePolicy); len(pruned) > 0 && &pruned[0] != &stepMessages[0] {
+						setMessages(pruned)
+					}
 				}
 				t.mu.Lock()
 				if !t.sentImages {

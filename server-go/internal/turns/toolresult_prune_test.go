@@ -314,3 +314,102 @@ func TestPruneStaleToolInputsIdempotent(t *testing.T) {
 		}
 	}
 }
+
+func TestToolPrunePolicyFromEnv(t *testing.T) {
+	t.Setenv("ALMA_TOOL_PRUNE_TRIGGER_RATIO", "0.7")
+	t.Setenv("ALMA_TOOL_PRUNE_CLEAR_AT_LEAST_TOKENS", "2500")
+	t.Setenv("ALMA_TOOL_PRUNE_EXCLUDE_TOOLS", "Bash, Read")
+	pol := toolPrunePolicyFromEnv()
+	if pol.TriggerRatio != 0.7 || pol.ClearAtLeastTokens != 2500 {
+		t.Fatalf("env knobs not read: %+v", pol)
+	}
+	if !pol.ExcludeTools["Bash"] || !pol.ExcludeTools["Read"] || len(pol.ExcludeTools) != 2 {
+		t.Fatalf("exclude tools not split: %v", pol.ExcludeTools)
+	}
+	if pol.KeepRecent != toolPruneKeepRecent || pol.MinChars != toolPruneMinChars {
+		t.Fatalf("defaults changed: %+v", pol)
+	}
+
+	t.Setenv("ALMA_TOOL_PRUNE_TRIGGER_RATIO", "abc")
+	t.Setenv("ALMA_TOOL_PRUNE_CLEAR_AT_LEAST_TOKENS", "-3")
+	t.Setenv("ALMA_TOOL_PRUNE_EXCLUDE_TOOLS", "")
+	bad := toolPrunePolicyFromEnv()
+	if bad.TriggerRatio != toolPruneTriggerRatio || bad.ClearAtLeastTokens != 0 || bad.ExcludeTools != nil {
+		t.Fatalf("malformed env should keep defaults: %+v", bad)
+	}
+}
+
+func TestPruneStaleToolContextExcludeTools(t *testing.T) {
+	msgs := []ai.ModelMessage{{Role: "user", Content: "go"}}
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("call_%d", i)
+		name := "Bash"
+		if i%2 == 0 {
+			name = "Read"
+		}
+		msgs = append(msgs,
+			ai.ModelMessage{Role: "assistant", Parts: []ai.ModelPart{{Type: "tool-call", ToolCallID: id, ToolName: name, Input: map[string]any{"command": "ls"}}}},
+			toolResultMsg(id, name, 2000))
+	}
+	pol := defaultToolPrunePolicy()
+	pol.ExcludeTools = map[string]bool{"Bash": true}
+	out := pruneStaleToolContext(msgs, pol)
+
+	readPruned, bashPruned := 0, 0
+	for i := range out {
+		for _, p := range out[i].Parts {
+			if p.Type != "tool-result" {
+				continue
+			}
+			text, _ := p.Output.Value.(string)
+			if !strings.HasPrefix(text, "[Older ") {
+				continue
+			}
+			if p.ToolName == "Bash" {
+				bashPruned++
+			} else {
+				readPruned++
+			}
+		}
+	}
+	if bashPruned != 0 {
+		t.Fatalf("excluded tool was pruned %d time(s)", bashPruned)
+	}
+	if readPruned == 0 {
+		t.Fatal("expected the non-excluded old results to be pruned")
+	}
+}
+
+func TestPruneStaleToolContextClearAtLeast(t *testing.T) {
+	msgs := historyWithResults(10, 1000)
+
+	high := defaultToolPrunePolicy()
+	high.ClearAtLeastTokens = 1 << 20 // unreachable
+	if out := pruneStaleToolContext(msgs, high); &out[0] != &msgs[0] {
+		t.Fatal("clear_at_least floor ignored: messages changed")
+	}
+
+	low := defaultToolPrunePolicy()
+	low.ClearAtLeastTokens = 100 // the 4 oldest results free ~3.5k chars = ~900 tokens
+	if out := pruneStaleToolContext(msgs, low); &out[0] == &msgs[0] {
+		t.Fatal("expected pruning when the saving clears the floor")
+	}
+}
+
+func TestToolPruneTrigger(t *testing.T) {
+	msgs := historyWithResults(10, 2000)
+	pol := defaultToolPrunePolicy()
+	if pol.triggered(msgs, 1e9) {
+		t.Fatal("a huge window should not trigger pruning")
+	}
+	if !pol.triggered(msgs, 100) {
+		t.Fatal("a tiny window should trigger pruning")
+	}
+	if !defaultToolPrunePolicy().triggered(msgs, 0) {
+		t.Fatal("an unknown window should mean always on")
+	}
+	pol.TriggerRatio = 0
+	if !pol.triggered(msgs, 1e9) {
+		t.Fatal("ratio 0 should mean always on")
+	}
+}
