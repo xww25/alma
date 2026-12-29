@@ -8,32 +8,36 @@ import (
 	"github.com/yetone/alma/server-go/ai/provider"
 )
 
-// Per-request pruning of stale tool results.
+// Per-request pruning of stale tool results and tool-call inputs.
 //
 // Mid-turn compaction (compaction.go / internal/compaction) only runs when the
 // context crosses the auto-compact threshold. Between two compactions every
 // historical tool result is re-sent verbatim on every step, which is where
 // most of the prompt budget goes in long tool-heavy turns: in a measured Alma
 // thread 82.8% of all characters were tool results (343k of 414k), and most of
-// them were outputs the model never needs to read again.
+// them were outputs the model never needs to read again. Tool-call arguments
+// are re-sent on every step too (16.0% of the same turn; 262k chars of tool
+// inputs in the full thread, of which 173k — 66.0% — is older than the last
+// six calls).
 //
-// pruneStaleToolResults keeps the most recent tool results intact and replaces
-// older, large ones with a short fixed placeholder, mirroring Anthropic's
-// context editing (context_management.clear_tool_uses_20250919: keep, and
-// clearing older tool results) and Claude Code's clearing of old tool results.
+// pruneStaleToolResults and pruneStaleToolInputs keep the most recent tool
+// results / tool-call inputs intact and replace older, large ones with a short
+// fixed placeholder, mirroring Anthropic's context editing
+// (context_management.clear_tool_uses_20250919 and clear_tool_inputs) and
+// Claude Code's clearing of old tool results.
 //
-// The rewrite is a pure function of the message list — no hidden state — so it
-// is idempotent: running it twice yields the same messages. When the model
-// appends a new tool result, only the one result at the keep boundary moves
-// from verbatim to placeholder; everything before it stays byte-identical, so
-// the provider's cached prompt prefix survives.
+// Both rewrites are pure functions of the message list — no hidden state — so
+// they are idempotent: running them twice yields the same messages. When the
+// model appends a new tool result, only the one result at the keep boundary
+// moves from verbatim to placeholder; everything before it stays byte-identical,
+// so the provider's cached prompt prefix survives.
 const (
-	// toolPruneKeepRecent is how many of the most recent tool-result parts
-	// stay verbatim.
+	// toolPruneKeepRecent is how many of the most recent tool results (and,
+	// separately, tool-call inputs) stay verbatim.
 	toolPruneKeepRecent = 6
-	// toolPruneMinChars is the minimum size of a tool output to be worth
-	// replacing. Smaller outputs are left alone: the placeholder has a fixed
-	// cost and covering a tiny result saves nothing.
+	// toolPruneMinChars is the minimum size of a tool output/input to be
+	// worth replacing. Smaller ones are left alone: the placeholder has a
+	// fixed cost and covering a tiny part saves nothing.
 	toolPruneMinChars = 400
 )
 
@@ -60,65 +64,17 @@ func toolResultText(out *provider.ToolResultOutput) (string, bool) {
 	return "", false
 }
 
-// pruneStaleToolResults rewrites the messages so that all but the most recent
-// toolPruneKeepRecent tool-result parts are replaced by a short placeholder.
-// It returns a new slice; the input is not modified. When nothing is eligible
-// it returns the input slice unchanged so callers can detect "no change".
-func pruneStaleToolResults(messages []ai.ModelMessage) []ai.ModelMessage {
-	type loc struct{ msg, part int }
-	var locs []loc
-	for i := range messages {
-		for j := range messages[i].Parts {
-			p := &messages[i].Parts[j]
-			if p.Type == "tool-result" && p.Output != nil {
-				locs = append(locs, loc{msg: i, part: j})
-			}
-		}
-	}
-	if len(locs) <= toolPruneKeepRecent {
-		return messages
-	}
-	cutoff := len(locs) - toolPruneKeepRecent
-
-	var out []ai.ModelMessage
-	copiedParts := map[int]bool{}
-	changed := false
-	for _, l := range locs[:cutoff] {
-		part := &messages[l.msg].Parts[l.part]
-		text, ok := toolResultText(part.Output)
-		if !ok || len(text) < toolPruneMinChars {
-			continue
-		}
-		if out == nil {
-			out = append([]ai.ModelMessage(nil), messages...)
-		}
-		if !copiedParts[l.msg] {
-			out[l.msg].Parts = append([]ai.ModelPart(nil), messages[l.msg].Parts...)
-			copiedParts[l.msg] = true
-		}
-		replacement := *out[l.msg].Parts[l.part].Output
-		replacement.Type = "text"
-		replacement.Value = toolPruneNote(part.ToolName, len(text))
-		out[l.msg].Parts[l.part].Output = &replacement
-		changed = true
-	}
-	if !changed {
-		return messages
-	}
-	return out
-}
-
 // toolInputNote is the placeholder input that replaces a pruned tool call
-// (Anthropic's context editing calls the same idea clear_tool_inputs). Tool
-// call arguments are re-sent on every step too, and a large run_script/Bash
-// argument is just as expensive as the result it produced; the recent ones
-// stay intact because the model may still be reasoning about them.
+// (Anthropic's context editing calls the same idea clear_tool_inputs). It is a
+// valid JSON object for every provider.
 func toolInputNote(chars int) map[string]any {
 	return map[string]any{
 		"_elided": fmt.Sprintf("older tool input elided to save context: %d chars", chars),
 	}
 }
 
+// toolInputSize is the JSON size of a tool-call input, the same unit the
+// provider will serialize.
 func toolInputSize(input any) int {
 	b, err := json.Marshal(input)
 	if err != nil {
@@ -127,17 +83,19 @@ func toolInputSize(input any) int {
 	return len(b)
 }
 
-// pruneStaleToolInputs keeps the most recent toolPruneKeepRecent tool-call
-// inputs verbatim and replaces older, large ones with a short map. It is the
-// input-side counterpart of pruneStaleToolResults: same keep window, same
-// minChars threshold, same pure-function / idempotent guarantee.
-func pruneStaleToolInputs(messages []ai.ModelMessage) []ai.ModelMessage {
-	type loc struct{ msg, part int }
-	var locs []loc
+type toolPartLoc struct{ msg, part int }
+
+// pruneStaleToolParts is the shared rewrite: collect every part matched by
+// match, keep the last toolPruneKeepRecent, and replace older ones whose
+// size(part) >= toolPruneMinChars via replace. It returns a new slice; the
+// input is not modified. When nothing is eligible it returns the input slice
+// unchanged so callers can detect "no change".
+func pruneStaleToolParts(messages []ai.ModelMessage, match func(*ai.ModelPart) bool, size func(*ai.ModelPart) int, replace func(*ai.ModelPart, int)) []ai.ModelMessage {
+	var locs []toolPartLoc
 	for i := range messages {
 		for j := range messages[i].Parts {
-			if messages[i].Parts[j].Type == "tool-call" {
-				locs = append(locs, loc{msg: i, part: j})
+			if match(&messages[i].Parts[j]) {
+				locs = append(locs, toolPartLoc{msg: i, part: j})
 			}
 		}
 	}
@@ -151,10 +109,7 @@ func pruneStaleToolInputs(messages []ai.ModelMessage) []ai.ModelMessage {
 	changed := false
 	for _, l := range locs[:cutoff] {
 		part := &messages[l.msg].Parts[l.part]
-		if part.Input == nil {
-			continue
-		}
-		n := toolInputSize(part.Input)
+		n := size(part)
 		if n < toolPruneMinChars {
 			continue
 		}
@@ -165,11 +120,42 @@ func pruneStaleToolInputs(messages []ai.ModelMessage) []ai.ModelMessage {
 			out[l.msg].Parts = append([]ai.ModelPart(nil), messages[l.msg].Parts...)
 			copiedParts[l.msg] = true
 		}
-		out[l.msg].Parts[l.part].Input = toolInputNote(n)
+		replace(&out[l.msg].Parts[l.part], n)
 		changed = true
 	}
 	if !changed {
 		return messages
 	}
 	return out
+}
+
+// pruneStaleToolResults rewrites the messages so that all but the most recent
+// toolPruneKeepRecent tool-result parts are replaced by a short placeholder.
+func pruneStaleToolResults(messages []ai.ModelMessage) []ai.ModelMessage {
+	return pruneStaleToolParts(messages,
+		func(p *ai.ModelPart) bool { return p.Type == "tool-result" && p.Output != nil },
+		func(p *ai.ModelPart) int {
+			text, ok := toolResultText(p.Output)
+			if !ok {
+				return 0
+			}
+			return len(text)
+		},
+		func(p *ai.ModelPart, n int) {
+			replacement := *p.Output
+			replacement.Type = "text"
+			replacement.Value = toolPruneNote(p.ToolName, n)
+			p.Output = &replacement
+		})
+}
+
+// pruneStaleToolInputs keeps the most recent toolPruneKeepRecent tool-call
+// inputs verbatim and replaces older, large ones with a short map. It is the
+// input-side counterpart of pruneStaleToolResults: same keep window, same
+// minChars threshold, same pure-function / idempotent guarantee.
+func pruneStaleToolInputs(messages []ai.ModelMessage) []ai.ModelMessage {
+	return pruneStaleToolParts(messages,
+		func(p *ai.ModelPart) bool { return p.Type == "tool-call" && p.Input != nil },
+		func(p *ai.ModelPart) int { return toolInputSize(p.Input) },
+		func(p *ai.ModelPart, n int) { p.Input = toolInputNote(n) })
 }
