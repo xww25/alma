@@ -32,9 +32,12 @@ import (
 // API are here too:
 //
 //   - trigger: only start pruning once the prompt reaches a share of the
-//     model's context window (ALMA_TOOL_PRUNE_TRIGGER_RATIO, default 0.5;
-//     0 = always). Measured on the un-pruned list, which only grows within a
-//     turn, so once on it stays on and the cached prefix does not flip-flop.
+//     model's context window. The share defaults to half of the auto-compact
+//     threshold from the settings row (threshold 80% → 0.4, threshold 40% →
+//     0.2), so pruning runs before compaction would;
+//     ALMA_TOOL_PRUNE_TRIGGER_RATIO overrides it (0 = always). Measured on the
+//     un-pruned list, which only grows within a turn, so once on it stays on
+//     and the cached prefix does not flip-flop.
 //   - clear_at_least: skip the edit when it would free fewer than N tokens
 //     (ALMA_TOOL_PRUNE_CLEAR_AT_LEAST_TOKENS, default 0).
 //   - exclude_tools: comma-separated tool names that are never pruned
@@ -81,10 +84,28 @@ func defaultToolPrunePolicy() toolPrunePolicy {
 	}
 }
 
-// toolPrunePolicyFromEnv reads the optional knobs from the environment.
-// Unset or malformed values keep the default.
-func toolPrunePolicyFromEnv() toolPrunePolicy {
+// toolPruneTriggerRatioFromSettings derives the trigger from the auto-compact
+// threshold (percent of the context window; 80 when unset): pruning starts at
+// half of it, so old results are cleared before compaction would fire.
+func toolPruneTriggerRatioFromSettings(settings json.RawMessage) float64 {
+	threshold := 80.0
+	if len(settings) > 0 {
+		var s struct {
+			Threshold *float64 `json:"threshold"`
+		}
+		if json.Unmarshal(settings, &s) == nil && s.Threshold != nil && *s.Threshold > 0 {
+			threshold = *s.Threshold
+		}
+	}
+	return threshold / 100 / 2
+}
+
+// toolPrunePolicyFromSettings reads the optional knobs from the environment.
+// Unset or malformed values keep the default (the trigger falls back to half
+// the auto-compact threshold given by the settings row).
+func toolPrunePolicyFromSettings(settings json.RawMessage) toolPrunePolicy {
 	pol := defaultToolPrunePolicy()
+	pol.TriggerRatio = toolPruneTriggerRatioFromSettings(settings)
 	if v := strings.TrimSpace(os.Getenv("ALMA_TOOL_PRUNE_TRIGGER_RATIO")); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
 			pol.TriggerRatio = f

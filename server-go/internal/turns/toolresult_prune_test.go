@@ -1,6 +1,7 @@
 package turns
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -315,11 +316,21 @@ func TestPruneStaleToolInputsIdempotent(t *testing.T) {
 	}
 }
 
-func TestToolPrunePolicyFromEnv(t *testing.T) {
+func TestToolPrunePolicyFromSettings(t *testing.T) {
+	// Default: half of the default auto-compact threshold (80%) = 0.4.
+	if got := toolPrunePolicyFromSettings(nil).TriggerRatio; got != 0.4 {
+		t.Fatalf("nil settings trigger = %v, want 0.4", got)
+	}
+	// The user's auto-compact threshold 40% -> trigger 0.2, so pruning fires
+	// before compaction would.
+	if got := toolPrunePolicyFromSettings(json.RawMessage(`{"enabled":true,"threshold":40}`)).TriggerRatio; got != 0.2 {
+		t.Fatalf("threshold 40 trigger = %v, want 0.2", got)
+	}
+
 	t.Setenv("ALMA_TOOL_PRUNE_TRIGGER_RATIO", "0.7")
 	t.Setenv("ALMA_TOOL_PRUNE_CLEAR_AT_LEAST_TOKENS", "2500")
 	t.Setenv("ALMA_TOOL_PRUNE_EXCLUDE_TOOLS", "Bash, Read")
-	pol := toolPrunePolicyFromEnv()
+	pol := toolPrunePolicyFromSettings(nil)
 	if pol.TriggerRatio != 0.7 || pol.ClearAtLeastTokens != 2500 {
 		t.Fatalf("env knobs not read: %+v", pol)
 	}
@@ -333,8 +344,8 @@ func TestToolPrunePolicyFromEnv(t *testing.T) {
 	t.Setenv("ALMA_TOOL_PRUNE_TRIGGER_RATIO", "abc")
 	t.Setenv("ALMA_TOOL_PRUNE_CLEAR_AT_LEAST_TOKENS", "-3")
 	t.Setenv("ALMA_TOOL_PRUNE_EXCLUDE_TOOLS", "")
-	bad := toolPrunePolicyFromEnv()
-	if bad.TriggerRatio != toolPruneTriggerRatio || bad.ClearAtLeastTokens != 0 || bad.ExcludeTools != nil {
+	bad := toolPrunePolicyFromSettings(nil)
+	if bad.TriggerRatio != 0.4 || bad.ClearAtLeastTokens != 0 || bad.ExcludeTools != nil {
 		t.Fatalf("malformed env should keep defaults: %+v", bad)
 	}
 }

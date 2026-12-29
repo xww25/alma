@@ -1840,9 +1840,9 @@ func (t *turn) stream() (*nodebridge.TurnOutcome, *nodebridge.TurnError) {
 				// Keep only the most recent tool results and tool-call inputs
 				// verbatim; older, large ones become a short placeholder so
 				// they are not re-sent on every step between two compactions.
-				// Starts once the prompt reaches toolPruneTriggerRatio of the
-				// window (trigger), honours exclude_tools and clear_at_least.
-				prunePolicy := toolPrunePolicyFromEnv()
+				// Starts once the prompt reaches half the auto-compact
+				// threshold (trigger), honours exclude_tools and clear_at_least.
+				prunePolicy := toolPrunePolicyFromSettings(p.AutoCompactSettings)
 				pruneWindow := 0.0
 				if p.ContextWindow != nil {
 					pruneWindow = *p.ContextWindow
