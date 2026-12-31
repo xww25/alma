@@ -207,8 +207,8 @@ func isStopped(s string) bool { return s != "working" && s != "starting" }
 var leadPrograms = map[string]bool{}
 
 func init() {
-	for _, p := range strings.Fields("alma head tail grep egrep jq wc sort uniq cut tr cat echo printf sed date sleep true column nl fold
-		ls pwd cd which where find file stat diff comm paste du df env printenv whoami uname basename dirname realpath md5sum sha1sum sha256sum git") {
+	for _, p := range strings.Fields(`alma head tail grep egrep jq wc sort uniq cut tr cat echo printf sed date sleep true column nl fold
+		ls pwd cd which where find file stat diff comm paste du df env printenv whoami uname basename dirname realpath md5sum sha1sum sha256sum git`) {
 		leadPrograms[p] = true
 	}
 	for _, p := range strings.Fields(`get-content gc select-string sls select-object select measure-object measure

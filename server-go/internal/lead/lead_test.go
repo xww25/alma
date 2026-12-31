@@ -151,7 +151,7 @@ func TestBashRefusal(t *testing.T) {
 		}
 	}
 	// And the guards the allowlist needs.
-	for _, c := range []string{"find . -exec rm {} \;","find . -delete","find . -fprint f","git push","git commit -m x","git reset --hard","git tag -d v1","env rm x","env -u X rm x","alma hook add x","alma plugin install x","alma config set a b","alma secrets list","alma mcp add x"} {
+	for _, c := range []string{"find . -exec rm {} \\;","find . -delete","find . -fprint f","git push","git commit -m x","git reset --hard","git tag -d v1","env rm x","env -u X rm x","alma hook add x","alma plugin install x","alma config set a b","alma secrets list","alma mcp add x"} {
 		if BashRefusal(c) == "" {
 			t.Errorf("BashRefusal(%q) allowed, want refused", c)
 		}
