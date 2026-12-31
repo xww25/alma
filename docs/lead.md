@@ -5,7 +5,7 @@ thinks, splits the goal, starts **threads** that do the pieces, sends them
 follow-ups, waits for them, reads their results and reports to the person.
 Each thread runs where its work is: an Alma chat on this server, or a coding
 agent (Claude Code, Codex, pi, omp, Amp, OpenCode, Devin, Hermes, Antigravity, Grok
-Build) in herdr on this computer or on another of the user's computers.
+Build, CodeBuddy Code) in herdr on this computer or on another of the user's computers.
 
 It follows the shape the agent products converged on in 2026 (Amp's Spaces
 and Puck, Anthropic's Managed Agents "brain and hands", Cursor's
@@ -59,7 +59,7 @@ All bodies are JSON. Errors are `{error: string}` with 400/404/409/503.
 ### Types
 
 ```ts
-type Agent = 'alma' | 'claude' | 'codex' | 'pi' | 'omp' | 'amp' | 'opencode' | 'devin' | 'hermes' | 'agy' | 'grok';
+type Agent = 'alma' | 'claude' | 'codex' | 'pi' | 'omp' | 'amp' | 'opencode' | 'devin' | 'hermes' | 'agy' | 'grok' | 'codebuddy';
 type State = 'starting' | 'working' | 'needs_you' | 'done' | 'idle' | 'error' | 'stopped' | 'missing';
 type Computer = { id: string; label: string } | null;           // null = this computer
 type Open = { threadId?: string; pane?: string; computer?: Computer };  // what a client opens
@@ -188,14 +188,14 @@ a question comes with what each answer leads to.
 
 ```
 alma lead start [--goal <text>]                 # this conversation leads (ALMA_THREAD_ID or HERDR_PANE_ID)
-alma lead spawn [--agent alma|claude|codex|pi|omp|amp|opencode|devin|hermes|agy|grok] [--computer <name>] [--cwd <dir>|--workspace <ws>|--project <id>]
+alma lead spawn [--agent alma|claude|codex|pi|omp|amp|opencode|devin|hermes|agy|grok|codebuddy] [--computer <name>] [--cwd <dir>|--workspace <ws>|--project <id>]
                 [--model <m>] [--effort <e>] [--isolated] <title> (<brief> | --file <path|->)  # prints the thread's ref
 alma lead send <thread> [--effort <e>] (<text> | --file <path|->)
 alma lead wait [<thread>...] [--any] [--timeout 30m]                  # all unfinished threads by default
 alma lead status [--json]
 alma lead read <thread> [--limit 20]
 alma lead attach <ref> | archive <thread>
-alma lead handoff [--to alma|claude|codex|pi|omp|amp|opencode|devin|hermes|agy|grok] [--computer <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [<note>]   # hand this conversation off
+alma lead handoff [--to alma|claude|codex|pi|omp|amp|opencode|devin|hermes|agy|grok|codebuddy] [--computer <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [<note>]   # hand this conversation off
 ```
 
 `<thread>` is a ref or `#n`. The lead is the calling conversation unless
@@ -203,7 +203,7 @@ alma lead handoff [--to alma|claude|codex|pi|omp|amp|opencode|devin|hermes|agy|g
 
 ## Lead mode (Alma chats)
 
-- Tools: `Bash` (only `alma …` and text filters: `head tail grep jq wc sort cat echo printf sed -n date sleep`; no redirection into files), `Skill`, `WebSearch`, `WebFetch`, `AskUserQuestion`. Everything else is off for the lead's turns.
+- Tools: `Bash` (only the read-only commands the gate allows: `alma` and the list in `electron/lead/core.ts` / `server-go/internal/lead/core.go` — text filters (`head tail grep jq wc sort cat echo printf sed -n …`) plus read-only lookups (`ls pwd cd which where find file stat diff comm paste du df env printenv whoami uname basename dirname realpath md5sum sha1sum sha256sum`), `git` read-only subcommands only (`log status diff show blame rev-parse describe shortlog tag -l`), `find` without `-exec/-execdir/-ok/-okdir/-delete/-fprint*`, and `env` with flags and VAR=value only; no redirection into files), `Skill`, `WebSearch`, `WebFetch`, `AskUserQuestion`. Everything else is off for the lead's turns. The refusal message names the full allowed list and the rules, generated from the gates themselves.
 - The `lead` skill is always loaded; it tells the model to plan, delegate, follow up and report, never to do the work itself.
 - Its threads start in the lead's project (folder) unless told otherwise.
 
@@ -228,8 +228,8 @@ a note plus a gate (`electron/lead/hook.ts`):
   URL) and exits 0 at once when there is none. Otherwise it asks
   `/api/lead/gate`; on `deny` it prints the reason and exits 2, which
   refuses the call. Alma unreachable → allowed (a chat is never stuck).
-- **Allowed** in lead mode: the shell, for `alma …` and text filters (as
-  for an Alma lead), reading (`Read`, `Grep`, `Glob`, `LS`: the shell's
+- **Allowed** in lead mode: the shell, for the read-only commands above (as
+  for an Alma lead; the refusal names the full list), reading (`Read`, `Grep`, `Glob`, `LS`: the shell's
   `cat` could anyway, and the lead reads its skill), `Skill`, `WebSearch`,
   `WebFetch`, `AskUserQuestion`, `TodoWrite`, `Task*`, `ToolSearch`, plan
   mode; Codex's `shell` / `exec_command` (checked the same way),
@@ -270,7 +270,7 @@ All three clients (desktop `desktop-native`, iOS, Android) show the same:
 4. **Hand off…** in the conversation menu of Alma chats and herdr chats: a
    real modal with Agent (Alma and every installed Herdr coding agent on the
    selected computer: Claude Code, Codex, pi, omp, Amp, OpenCode, Devin,
-   Hermes, Antigravity, Grok Build), Computer (this one and the paired ones), Folder
+   Hermes, Antigravity, Grok Build, CodeBuddy Code), Computer (this one and the paired ones), Folder
    (prefilled; only for coding agents), and a note. Hand off opens the new
    conversation.
 5. **New lead**: in the new-chat menu (Alma chats), and **Lead mode** in
